@@ -3,10 +3,24 @@ display_names = ["Type","Course","Title","Department","Campus","Posted","Closes"
 dropdown_not_search = [1,0,0,0,1,1,1]
 
 
-import pandas as pd
-# Read the CSV file into a pandas DataFrame
-df = pd.read_csv("result.csv")
-print(sorted(df.columns))
+import csv
+import html
+from datetime import datetime
+
+from dateutil import parser as du_parser
+
+NA_VALUES = {
+    "", "#N/A", "#N/A N/A", "#NA", "-1.#IND", "-1.#QNAN", "-NaN", "-nan",
+    "1.#IND", "1.#QNAN", "<NA>", "N/A", "NA", "NULL", "NaN", "None",
+    "n/a", "nan", "null",
+}
+
+# Read the CSV file into a list of rows
+with open("result.csv", newline="", encoding="utf-8") as csv_file:
+    reader = csv.DictReader(csv_file)
+    fieldnames = reader.fieldnames or []
+    rows = list(reader)
+print(sorted(fieldnames))
 
 
 def strip_whitespace(x):
@@ -14,46 +28,116 @@ def strip_whitespace(x):
         return x.strip()
     else:
         return x
-df = df.map(strip_whitespace)
+rows = [
+    {key: None if isinstance(value, str) and value in NA_VALUES else strip_whitespace(value)
+     for key, value in row.items()}
+    for row in rows
+]
+
+
+def parse_date(value, fmt=None, dayfirst=False):
+    if not value:
+        return None
+    try:
+        if fmt is not None:
+            return datetime.strptime(value, fmt)
+        return du_parser.parse(value, dayfirst=dayfirst)
+    except (ValueError, OverflowError, TypeError):
+        return None
+
+
+def guess_date_format(values, dayfirst):
+    # Guess the format based on the first non-empty value
+    first = next((value for value in values if value), None)
+    if first is None:
+        return None
+
+    # Common formats in order; ambiguous day/month formats depend on dayfirst
+    if dayfirst:
+        formats = ('%d/%m/%Y', '%d-%m-%Y', '%d.%m.%Y', '%m/%d/%Y', '%m-%d-%Y', '%m.%d.%Y')
+    else:
+        formats = ('%m/%d/%Y', '%m-%d-%Y', '%m.%d.%Y', '%d/%m/%Y', '%d-%m-%Y', '%d.%m.%Y')
+    formats += (
+        '%d-%b-%Y', '%d-%B-%Y', '%b-%d-%Y', '%B-%d-%Y', '%Y-%m-%d', '%Y.%m.%d',
+        '%Y/%m/%d', '%d %b %Y', '%d %B %Y', '%b %d, %Y', '%B %d, %Y',
+        '%Y%m%d', '%Y-%m-%dT%H:%M:%S', '%Y-%m-%d %H:%M:%S',
+    )
+    for fmt in formats:
+        try:
+            datetime.strptime(first, fmt)
+            return fmt
+        except (ValueError, TypeError):
+            continue
+    return None
 
 
 def format_date_column(frame, column_name):
     # Attempt flexible parsing: try default, then day-first, then common explicit formats
-    series = frame[column_name]
-    parsed = pd.to_datetime(series, errors='coerce', dayfirst=False)
+    series = [row[column_name] for row in frame]
+
+    def parse_series(dayfirst):
+        fmt = guess_date_format(series, dayfirst)
+        return [parse_date(value, fmt, dayfirst) for value in series]
+
+    parsed = parse_series(False)
 
     # If many values remain unparsed, try day-first parsing and fill missing
-    if parsed.isna().any():
-        parsed_dayfirst = pd.to_datetime(series, errors='coerce', dayfirst=True)
-        parsed = parsed.fillna(parsed_dayfirst)
+    if any(value is None for value in parsed):
+        parsed_dayfirst = parse_series(True)
+        parsed = [value if value is not None else dayfirst_value
+                  for value, dayfirst_value in zip(parsed, parsed_dayfirst)]
 
     # Fallback: try a few explicit common formats
-    if parsed.isna().any():
+    if any(value is None for value in parsed):
         for fmt in ('%d-%b-%Y', '%d-%B-%Y', '%d.%m.%Y', '%Y-%m-%d', '%Y.%m.%d'):
-            parsed_fmt = pd.to_datetime(series, format=fmt, errors='coerce')
-            parsed = parsed.fillna(parsed_fmt)
-            if not parsed.isna().any():
+            parsed_fmt = [parse_date(value, fmt) for value in series]
+            parsed = [value if value is not None else fmt_value
+                      for value, fmt_value in zip(parsed, parsed_fmt)]
+            if all(value is not None for value in parsed):
                 break
 
     # Format successfully parsed dates; leave unparsed values unchanged
-    formatted = parsed.dt.strftime('%Y.%m.%d')
-    frame[column_name] = formatted.where(parsed.notna(), series)
+    for row, value in zip(frame, parsed):
+        if value is not None:
+            row[column_name] = value.strftime('%Y.%m.%d')
 
 
-format_date_column(df, "posting_date")
-format_date_column(df, "closing_date")
+format_date_column(rows, "posting_date")
+format_date_column(rows, "closing_date")
 
 
 #course_id_to_id = dict(zip(df['course_id'], df['id']))
-df["course_id"]+="|"+df["id"].astype(str)
-df = df[cols]
+for row in rows:
+    if row["course_id"] is not None:
+        row["course_id"] += "|" + str(row["id"])
+rows = [{key: row.get(key) for key in cols} for row in rows]
 
 # Rename columns to human-readable display names
-df.columns = display_names
+rows = [{display: row[key] for key, display in zip(cols, display_names)} for row in rows]
 
-# Convert the DataFrame to an HTML table
-html_table = df.to_html(index=False,header=True)
-footer = "<tfoot>\n<tr>" + " ".join(["<th>"+ i +"</th>\n" for i in df.columns])+"</tr>\n  </tfoot>"
+
+def html_cell(value):
+    if value is None:
+        return "NaN"
+    rs = str(value).replace("\t", r"\t").replace("\r", r"\r").replace("\n", r"\n")
+    rs = html.escape(rs, quote=False).strip()
+    # Replace spaces between strings with non-breaking spaces
+    return rs.replace("  ", "&nbsp;&nbsp;")
+
+
+# Convert the rows to an HTML table
+html_table = '<table border="1" class="dataframe">\n'
+html_table += '  <thead>\n    <tr style="text-align: right;">\n'
+for name in display_names:
+    html_table += '      <th>' + html.escape(name) + '</th>\n'
+html_table += '    </tr>\n  </thead>\n  <tbody>\n'
+for row in rows:
+    html_table += '    <tr>\n'
+    for name in display_names:
+        html_table += '      <td>' + html_cell(row[name]) + '</td>\n'
+    html_table += '    </tr>\n'
+html_table += '  </tbody>\n</table>'
+footer = "<tfoot>\n<tr>" + " ".join(["<th>"+ i +"</th>\n" for i in display_names])+"</tr>\n  </tfoot>"
 
 
 indices_of_search = [index for index, value in enumerate(dropdown_not_search) if value == 0]
@@ -442,9 +526,5 @@ for varStr in replacements:
     htmlstr = htmlstr.replace(varName,str(var))
 
 
-with open("index.html", mode='w') as f:
+with open("index.html", mode='w', encoding='utf-8') as f:
     f.write(htmlstr)
-
-
-
-
